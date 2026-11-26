@@ -1,5 +1,6 @@
 module ircfiber.network_write_gate;
 
+import std.conv : to;
 import std.uuid : randomUUID;
 import vibe.data.bson : Bson;
 import vibe.db.redis.redis : RedisDatabase;
@@ -11,10 +12,17 @@ import ircfiber.storage.redis : RedisStorage;
 enum NETWORK_WRITE_EXCLUSION_KEY = "irc:holder:maintenance:write-exclusion";
 enum NETWORK_WRITERS_KEY = "irc:holder:maintenance:writers";
 enum NETWORK_WRITER_LIMIT = 256;
+enum NETWORK_CONNECTION_RESERVE = 16;
+
+/// Only explicit connection lifecycle call sites can consume the bounded
+/// reserve. All writers occupy the same roster for holder maintenance.
+enum NetworkWriteAdmission { standard, connectionLifecycle }
 
 enum NETWORK_WRITER_BEGIN_SCRIPT = q"LUA
 if redis.call('EXISTS', KEYS[1]) ~= 0 then return {'maintenance'} end
-if redis.call('SCARD', KEYS[2]) >= 256 then return {'saturated'} end
+local limit = tonumber(ARGV[2])
+if not limit then return {'invalid'} end
+if redis.call('SCARD', KEYS[2]) >= limit then return {'saturated'} end
 if redis.call('SADD', KEYS[2], ARGV[1]) ~= 1 then return {'collision'} end
 return {'admitted'}
 LUA";
@@ -52,12 +60,14 @@ struct NetworkWriter {
     private size_t unconfirmed;
     @disable this(this);
 
-    private this(RedisDatabase db) {
+    private this(RedisDatabase db, NetworkWriteAdmission admission) {
         this.db = db;
         token = randomUUID().toString();
+        const limit = admission == NetworkWriteAdmission.connectionLifecycle
+            ? NETWORK_WRITER_LIMIT + NETWORK_CONNECTION_RESERVE : NETWORK_WRITER_LIMIT;
         try {
             auto result = db.eval!string(NETWORK_WRITER_BEGIN_SCRIPT,
-                [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], token);
+                [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], [token, limit.to!string]);
             if (result.empty) throw new NetworkWriteUnavailableException("network_write_unavailable");
             const state = result.front.idup;
             if (state == "maintenance") throw new NetworkWriteUnavailableException();
@@ -90,19 +100,21 @@ struct NetworkWriter {
 /// it cannot close the gate between this operation's acknowledged steps.
 /// Canonical effects must use the tracked mutation helpers and must not escape
 /// into a detached task. Validate consumer inputs before entering this scope.
-T runNetworkWrite(T)(RedisStorage redis, scope T delegate(ref NetworkWriter) body) {
+T runNetworkWrite(T)(RedisStorage redis, scope T delegate(ref NetworkWriter) body,
+        NetworkWriteAdmission admission = NetworkWriteAdmission.standard) {
     if (redis is null || redis.getClient() is null)
         throw new NetworkWriteUnavailableException("network_write_unavailable");
     static if (is(T == void)) {
-        runNetworkWrite!T(redis.getDb(), body);
+        runNetworkWrite!T(redis.getDb(), body, admission);
     } else {
-        return runNetworkWrite!T(redis.getDb(), body);
+        return runNetworkWrite!T(redis.getDb(), body, admission);
     }
 }
 
 /// Reuse an already connected database without allocating another connection.
-T runNetworkWrite(T)(RedisDatabase db, scope T delegate(ref NetworkWriter) body) {
-    auto writer = NetworkWriter(db);
+T runNetworkWrite(T)(RedisDatabase db, scope T delegate(ref NetworkWriter) body,
+        NetworkWriteAdmission admission = NetworkWriteAdmission.standard) {
+    auto writer = NetworkWriter(db, admission);
     // A domain/read failure is not an in-flight mutation. Only tracked,
     // unacknowledged effects retain evidence, including on exceptional exits.
     scope (exit) writer.confirmed = writer.unconfirmed == 0;
