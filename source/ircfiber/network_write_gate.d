@@ -11,7 +11,7 @@ import ircfiber.storage.redis : RedisStorage;
 /// a positively acknowledged completion permits removal of their token.
 enum NETWORK_WRITE_EXCLUSION_KEY = "irc:holder:maintenance:write-exclusion";
 enum NETWORK_WRITERS_KEY = "irc:holder:maintenance:writers";
-enum NETWORK_WRITER_LIMIT = 256;
+enum NETWORK_WRITER_LIMIT = 512;
 enum NETWORK_CONNECTION_RESERVE = 16;
 
 /// Only explicit connection lifecycle call sites can consume the bounded

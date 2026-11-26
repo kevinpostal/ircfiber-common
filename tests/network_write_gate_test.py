@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -10,14 +11,15 @@ import unittest
 
 EXCLUSION = "irc:holder:maintenance:write-exclusion"
 WRITERS = "irc:holder:maintenance:writers"
-STANDARD_LIMIT = 256
-LIFECYCLE_LIMIT = 272
+GATE_SOURCE = (Path(__file__).resolve().parents[1] / "source/ircfiber/network_write_gate.d").read_text(encoding="utf-8")
 
 
-def admission_script():
-    path = Path(__file__).resolve().parents[1] / "source/ircfiber/network_write_gate.d"
-    source = path.read_text(encoding="utf-8")
-    return source.split('enum NETWORK_WRITER_BEGIN_SCRIPT = q"LUA\n', 1)[1].split('\nLUA";', 1)[0]
+def gate_constant(name):
+    return int(re.search(rf"^enum {name} = ([0-9]+);$", GATE_SOURCE, re.MULTILINE)[1])
+
+
+STANDARD_LIMIT = gate_constant("NETWORK_WRITER_LIMIT")
+LIFECYCLE_LIMIT = STANDARD_LIMIT + gate_constant("NETWORK_CONNECTION_RESERVE")
 
 
 class NetworkAdmissionTest(unittest.TestCase):
@@ -49,7 +51,7 @@ class NetworkAdmissionTest(unittest.TestCase):
             time.sleep(0.03)
         else:
             raise RuntimeError("fixture Redis did not become ready")
-        cls.script = admission_script()
+        cls.script = GATE_SOURCE.split('enum NETWORK_WRITER_BEGIN_SCRIPT = q"LUA\n', 1)[1].split('\nLUA";', 1)[0]
 
     @classmethod
     def redis(cls, *args):
@@ -72,10 +74,17 @@ class NetworkAdmissionTest(unittest.TestCase):
     def members(self):
         return set(self.redis("SMEMBERS", WRITERS).splitlines())
 
-    def test_standard_writes_remain_refused_at_256(self):
-        old = self.seed(STANDARD_LIMIT)
-        self.assertEqual(self.admit("standard", STANDARD_LIMIT), "saturated")
-        self.assertEqual(self.members(), old)
+    def test_standard_write_can_enter_with_old_roster_still_present(self):
+        old = self.seed(256)
+        self.assertEqual(self.admit("standard", STANDARD_LIMIT), "admitted")
+        self.assertEqual(self.members(), old | {"standard"})
+        self.assertEqual(self.redis("TTL", WRITERS), "-1")
+
+    def test_last_standard_slot_is_512(self):
+        old = self.seed(511)
+        self.assertEqual(self.admit("last", STANDARD_LIMIT), "admitted")
+        self.assertEqual(self.admit("overflow", STANDARD_LIMIT), "saturated")
+        self.assertEqual(self.members(), old | {"last"})
 
     def test_explicit_lifecycle_under_standard_limit_does_not_borrow(self):
         old = self.seed(STANDARD_LIMIT - 1)
@@ -90,7 +99,7 @@ class NetworkAdmissionTest(unittest.TestCase):
         self.assertEqual(self.admit("disconnect", LIFECYCLE_LIMIT), "collision")
 
     def test_lifecycle_limit_is_bounded(self):
-        old = self.seed(LIFECYCLE_LIMIT - 1)
+        old = self.seed(527)
         self.assertEqual(self.admit("last", LIFECYCLE_LIMIT), "reserved")
         self.assertEqual(self.admit("overflow", LIFECYCLE_LIMIT), "saturated")
         self.assertEqual(self.members(), old | {"last"})
