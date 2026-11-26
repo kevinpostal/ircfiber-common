@@ -5,6 +5,7 @@ import std.uuid : randomUUID;
 import vibe.data.bson : Bson;
 import vibe.db.redis.redis : RedisDatabase;
 import ircfiber.db.mongo : AppMongoConnection;
+import ircfiber.logging : logJsonMap;
 import ircfiber.storage.redis : RedisStorage;
 
 /// Shared with the offline collector. Uncertain writers have no lease: only
@@ -72,22 +73,30 @@ struct NetworkWriter {
         token = randomUUID().toString();
         const limit = admission == NetworkWriteAdmission.connectionLifecycle
             ? NETWORK_WRITER_LIMIT + NETWORK_CONNECTION_RESERVE : NETWORK_WRITER_LIMIT;
+        string state;
         try {
             auto result = db.eval!string(NETWORK_WRITER_BEGIN_SCRIPT,
                 [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY],
                 [token, limit.to!string, NETWORK_WRITER_LIMIT.to!string]);
-            if (result.empty) throw new NetworkWriteUnavailableException("network_write_unavailable");
-            const state = result.front.idup;
-            if (state == "maintenance") throw new NetworkWriteUnavailableException();
-            reserved = state == "reserved";
-            if (!reserved && state != "admitted")
-                throw new NetworkWriteUnavailableException("network_write_unavailable");
-        } catch (NetworkWriteUnavailableException e) { throw e; }
-        catch (Exception) {
-            // Admission may have committed before its reply was lost. Do not
-            // SREM here, even though Mongo has not yet been dispatched.
-            throw new NetworkWriteUnavailableException("network_write_unavailable");
+            version (RoutingPolicyTest) {
+                if (networkWriterAdmissionRepliedForTest !is null) networkWriterAdmissionRepliedForTest(token);
+            }
+            if (!result.empty) state = result.front.idup;
+        } catch (Exception) {
+            // Treat a lost reply like any other unrecognized acknowledgement.
         }
+        switch (state) {
+            case "maintenance": throw new NetworkWriteUnavailableException();
+            case "admitted": return;
+            case "reserved": reserved = true; return;
+            case "saturated", "collision", "invalid": break;
+            default:
+                // Did not establish ownership. Do not remove this token even
+                // though no canonical effect has been dispatched yet.
+                warnWriterUncertainty(token, "admission_ack_uncertain");
+                break;
+        }
+        throw new NetworkWriteUnavailableException("network_write_unavailable");
     }
 
     private void beginStep() {
@@ -97,12 +106,33 @@ struct NetworkWriter {
     }
 
     ~this() {
-        if (!confirmed) return;
-        // Failed/ambiguous removal conservatively retains evidence. Never mask
-        // an acknowledged Mongo write with an unrelated Redis/cache failure.
-        try db.srem(NETWORK_WRITERS_KEY, token);
-        catch (Exception) {}
+        if (!confirmed) {
+            if (unconfirmed) warnWriterUncertainty(token, "effect_ack_uncertain");
+            return;
+        }
+        // Releasing this exact token is idempotent; only retry bookkeeping,
+        // never the effects. Zero removals is also a valid acknowledgement.
+        foreach (attempt; 0 .. 2) {
+            try {
+                version (RoutingPolicyTest) {
+                    if (networkWriterReleasingForTest !is null) networkWriterReleasingForTest(token);
+                }
+                db.srem(NETWORK_WRITERS_KEY, token);
+                return;
+            } catch (Exception) {
+                // Do not mask an acknowledged application result.
+            }
+        }
+        warnWriterUncertainty(token, "release_ack_uncertain");
     }
+}
+
+private void warnWriterUncertainty(string token, string reason) {
+    // A missing acknowledgement is not proof that a token is still present.
+    // Keep the underlying exception (which may contain payloads) out of logs.
+    try logJsonMap("warn", "network-writer", "Network writer record may remain",
+        ["writer": token, "reason": reason]);
+    catch (Exception) {} // Diagnostics cannot change the application outcome.
 }
 
 /// Admit before the first effect and retain ownership across every fiber yield.
@@ -253,6 +283,8 @@ private bool nonnegativeCount(Bson value) {
 version (RoutingPolicyTest) {
     /// Deterministic fiber barrier after real Redis admission, before dispatch.
     void delegate(string token) networkMutationAdmittedForTest;
+    void delegate(string token) networkWriterAdmissionRepliedForTest;
+    void delegate(string token) networkWriterReleasingForTest;
     void delegate() networkMutationRepliedForTest;
     void delegate(ref Bson reply) networkMutationReplyObservedForTest;
     void delegate() networkRedisMutationRepliedForTest;

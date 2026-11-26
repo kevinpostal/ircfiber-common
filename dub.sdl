@@ -76,6 +76,14 @@ configuration "egress-admission-redis-test" {
     versions "VibeUseFibers" "EgressAdmissionRedisTest"
 }
 
+configuration "network-write-redis-test" {
+    targetType "executable"
+    targetName "network-write-redis-test"
+    mainSourceFile "tests/network_write_redis_test.d"
+    excludedSourceFiles "source/ircfiber/runtime_diagnostic.d"
+    versions "VibeUseFibers" "RoutingPolicyTest" "NetworkWriteRedisTest"
+}
+
 configuration "services-protocol-test" {
     targetType "executable"
     targetName "services-protocol-test"

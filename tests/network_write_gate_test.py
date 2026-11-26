@@ -1,8 +1,15 @@
-"""Exercise the actual admission script against an owned, Unix-only Redis."""
+"""Exercise the real gate on an owned Redis.
 
+Run native fault cases as well with NETWORK_WRITE_TEST_BIN set to the binary
+from `dub build --config=network-write-redis-test`.
+"""
+
+import json
 import os
 from pathlib import Path
 import re
+import secrets
+import socket
 import subprocess
 import tempfile
 import time
@@ -20,6 +27,7 @@ def gate_constant(name):
 
 STANDARD_LIMIT = gate_constant("NETWORK_WRITER_LIMIT")
 LIFECYCLE_LIMIT = STANDARD_LIMIT + gate_constant("NETWORK_CONNECTION_RESERVE")
+NATIVE_TEST_BIN = os.environ.get("NETWORK_WRITE_TEST_BIN")
 
 
 class NetworkAdmissionTest(unittest.TestCase):
@@ -28,8 +36,16 @@ class NetworkAdmissionTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="writer-gate-", dir=os.environ.get("JCODE_SCRATCH_DIR"))
         cls.addClassCleanup(directory.cleanup)
         cls.socket = str(Path(directory.name) / "redis.sock")
+        cls.port = 0
+        if NATIVE_TEST_BIN:
+            # Only the native client needs TCP. Mark ownership over the Unix
+            # socket before asking it to perform any fixture writes via TCP.
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                cls.port = listener.getsockname()[1]
         process = subprocess.Popen(
-            ["redis-server", "--port", "0", "--unixsocket", cls.socket, "--unixsocketperm", "700",
+            ["redis-server", "--bind", "127.0.0.1", "--port", str(cls.port),
+             "--unixsocket", cls.socket, "--unixsocketperm", "700",
              "--save", "", "--appendonly", "no", "--dir", directory.name, "--loglevel", "warning"],
             stdout=subprocess.DEVNULL,
         )
@@ -114,6 +130,25 @@ class NetworkAdmissionTest(unittest.TestCase):
     def test_missing_bound_cannot_admit(self):
         self.assertEqual(self.admit("unclassified"), "invalid")
         self.assertEqual(self.members(), set())
+
+    @unittest.skipUnless(NATIVE_TEST_BIN, "set NETWORK_WRITE_TEST_BIN to run the native release fault cases")
+    def test_native_release_faults_retry_only_confirmed_token_and_log_uncertainty(self):
+        marker = secrets.token_hex(16)
+        self.assertEqual(self.redis("SET", "irc:test:network-write:disposable", marker), "OK")
+        result = subprocess.run([str(Path(NATIVE_TEST_BIN).resolve()), str(self.port), marker],
+                                capture_output=True, text=True, timeout=15,
+                                env={**os.environ, "IRCFIBER_LOG_LEVEL": "warn"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Network writer Redis release test: PASS", result.stdout)
+        self.assertNotIn("fixture-private-error-must-not-be-logged", result.stdout + result.stderr)
+        logs = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
+        writer_logs = [line for line in logs if line.get("component") == "network-writer"]
+        self.assertCountEqual([line["reason"] for line in writer_logs],
+                              ["admission_ack_uncertain", "effect_ack_uncertain", "release_ack_uncertain"])
+        for line in writer_logs:
+            self.assertEqual(line["level"], "warn")
+            self.assertRegex(line["writer"], r"^[0-9a-f-]{36}$")
+        self.assertEqual(self.members(), {"preexisting-ack-unknown"})
 
 
 if __name__ == "__main__":
