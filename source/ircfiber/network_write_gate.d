@@ -21,9 +21,12 @@ enum NetworkWriteAdmission { standard, connectionLifecycle }
 enum NETWORK_WRITER_BEGIN_SCRIPT = q"LUA
 if redis.call('EXISTS', KEYS[1]) ~= 0 then return {'maintenance'} end
 local limit = tonumber(ARGV[2])
-if not limit then return {'invalid'} end
-if redis.call('SCARD', KEYS[2]) >= limit then return {'saturated'} end
+local ordinary = tonumber(ARGV[3])
+if not limit or not ordinary then return {'invalid'} end
+local writers = redis.call('SCARD', KEYS[2])
+if writers >= limit then return {'saturated'} end
 if redis.call('SADD', KEYS[2], ARGV[1]) ~= 1 then return {'collision'} end
+if writers >= ordinary then return {'reserved'} end
 return {'admitted'}
 LUA";
 
@@ -57,8 +60,12 @@ struct NetworkWriter {
     private RedisDatabase db;
     private string token;
     private bool confirmed;
+    private bool reserved;
     private size_t unconfirmed;
     @disable this(this);
+
+    /// True only when this operation could not have used an ordinary slot.
+    bool borrowedConnectionSlot() const @property { return reserved; }
 
     private this(RedisDatabase db, NetworkWriteAdmission admission) {
         this.db = db;
@@ -67,11 +74,14 @@ struct NetworkWriter {
             ? NETWORK_WRITER_LIMIT + NETWORK_CONNECTION_RESERVE : NETWORK_WRITER_LIMIT;
         try {
             auto result = db.eval!string(NETWORK_WRITER_BEGIN_SCRIPT,
-                [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], [token, limit.to!string]);
+                [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY],
+                [token, limit.to!string, NETWORK_WRITER_LIMIT.to!string]);
             if (result.empty) throw new NetworkWriteUnavailableException("network_write_unavailable");
             const state = result.front.idup;
             if (state == "maintenance") throw new NetworkWriteUnavailableException();
-            if (state != "admitted") throw new NetworkWriteUnavailableException("network_write_unavailable");
+            reserved = state == "reserved";
+            if (!reserved && state != "admitted")
+                throw new NetworkWriteUnavailableException("network_write_unavailable");
         } catch (NetworkWriteUnavailableException e) { throw e; }
         catch (Exception) {
             // Admission may have committed before its reply was lost. Do not

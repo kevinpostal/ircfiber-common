@@ -65,8 +65,9 @@ class NetworkAdmissionTest(unittest.TestCase):
         self.assertEqual(self.redis("SADD", WRITERS, *sorted(tokens)), str(count))
         return tokens
 
-    def admit(self, token, *ceiling):
-        return self.redis("EVAL", self.script, "2", EXCLUSION, WRITERS, token, *map(str, ceiling))
+    def admit(self, token, ceiling=None):
+        bounds = [] if ceiling is None else [str(ceiling), str(STANDARD_LIMIT)]
+        return self.redis("EVAL", self.script, "2", EXCLUSION, WRITERS, token, *bounds)
 
     def members(self):
         return set(self.redis("SMEMBERS", WRITERS).splitlines())
@@ -76,16 +77,21 @@ class NetworkAdmissionTest(unittest.TestCase):
         self.assertEqual(self.admit("standard", STANDARD_LIMIT), "saturated")
         self.assertEqual(self.members(), old)
 
+    def test_explicit_lifecycle_under_standard_limit_does_not_borrow(self):
+        old = self.seed(STANDARD_LIMIT - 1)
+        self.assertEqual(self.admit("disconnect", LIFECYCLE_LIMIT), "admitted")
+        self.assertEqual(self.members(), old | {"disconnect"})
+
     def test_lifecycle_write_admitted_without_removing_old_records(self):
         old = self.seed(STANDARD_LIMIT)
-        self.assertEqual(self.admit("disconnect", LIFECYCLE_LIMIT), "admitted")
+        self.assertEqual(self.admit("disconnect", LIFECYCLE_LIMIT), "reserved")
         self.assertEqual(self.members(), old | {"disconnect"})
         self.assertEqual(self.redis("TTL", WRITERS), "-1")
         self.assertEqual(self.admit("disconnect", LIFECYCLE_LIMIT), "collision")
 
     def test_lifecycle_limit_is_bounded(self):
         old = self.seed(LIFECYCLE_LIMIT - 1)
-        self.assertEqual(self.admit("last", LIFECYCLE_LIMIT), "admitted")
+        self.assertEqual(self.admit("last", LIFECYCLE_LIMIT), "reserved")
         self.assertEqual(self.admit("overflow", LIFECYCLE_LIMIT), "saturated")
         self.assertEqual(self.members(), old | {"last"})
 
