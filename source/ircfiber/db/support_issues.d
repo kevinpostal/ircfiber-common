@@ -582,6 +582,14 @@ final class SupportIssueRepository {
         return SupportIssueRecord.fromBson(doc);
     }
 
+    /// Live issue by Jira key (e.g. `IRCF-123`), or init when absent or trashed.
+    SupportIssueRecord getByJiraKey(string key) @trusted {
+        if (key.length == 0) return SupportIssueRecord.init;
+        auto doc = collection.findOne(Bson(["jiraKey": Bson(key), "deletedAt": liveMatch()]));
+        if (doc.isNull) return SupportIssueRecord.init;
+        return SupportIssueRecord.fromBson(doc);
+    }
+
     /// One of the user's own live issues, or init when absent / not theirs / trashed.
     SupportIssueRecord getByIdForUser(string userId, string id) @trusted {
         auto doc = collection.findOne(Bson(["_id": Bson(id), "userId": Bson(userId), "deletedAt": liveMatch()]));
