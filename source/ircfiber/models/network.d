@@ -435,6 +435,10 @@ struct NetworkConfig {
     RoutingPreferences routing;
     /// Per-network avatar override; empty defers to `defaultAvatarUrl`.
     string avatarUrl = "";
+    /// Custom tile icon shown for this network in the client (a hosted
+    /// avatar-library WebP URL); empty means none. Unrelated to the
+    /// avatar published on the network.
+    string iconUrl = "";
     /// Denormalized copy of the owner's account default avatar, kept in
     /// sync so the engine can resolve the effective avatar without a
     /// round trip to Mongo.
@@ -595,6 +599,7 @@ struct NetworkConfig {
             "autoJoinDelaySeconds": Json(autoJoinDelaySeconds),
             "routing": routing.valid ? routing.toJson() : Json(null),
             "avatarUrl": Json(avatarUrl),
+            "iconUrl": Json(iconUrl),
             "defaultAvatarUrl": Json(defaultAvatarUrl),
             "profileMetadata": serializeToJson(profileMetadata),
             "monitoredNicks": serializeToJson(monitoredNicks),
@@ -704,6 +709,19 @@ unittest {
     assert(json["services"]["provider"].get!string == "auto");
     assert(json["services"]["server"].get!string == "");
     assert(json["services"]["pins"].length == 0);
+}
+
+@("NetworkConfig toJson carries iconUrl apart from the avatar")
+unittest {
+    NetworkConfig cfg;
+    cfg.id = randomUUID();
+    assert(cfg.toJson()["iconUrl"].get!string == "");
+    cfg.iconUrl = "/avatars/icon.webp";
+    cfg.defaultAvatarUrl = "/avatars/default.webp";
+    auto json = cfg.toJson();
+    assert(json["iconUrl"].get!string == "/avatars/icon.webp");
+    assert(json["avatarUrl"].get!string == "");
+    assert(cfg.effectiveAvatarUrl == "/avatars/default.webp");
 }
 
 @("sanitizeIdent keeps ident-safe bytes and caps length")
