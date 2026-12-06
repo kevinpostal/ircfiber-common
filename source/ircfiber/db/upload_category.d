@@ -284,7 +284,7 @@ unittest {
         "local": uploadLocalExpression(),
     ])])];
     size_t seen;
-    foreach (doc; collection.aggregate!Bson(pipeline, AggregateOptions.init)) {
+    foreach (doc; collection.aggregate!(Bson, Bson)(pipeline, AggregateOptions.init)) {
         const example = examples[doc["index"].get!int];
         assert(doc["category"].get!string == uploadCategory(example.mime, example.original, example.url, example.display));
         assert(doc["original"].get!string == uploadOriginalName(example.original, example.url, example.display));

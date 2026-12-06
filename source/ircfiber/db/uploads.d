@@ -82,7 +82,11 @@ struct UploadRecord {
         r.thumbUrl = b["thumbUrl"].get!string;
         r.createdAt = b["createdAt"].get!long;
         r.deleted = b["deleted"].get!bool;
-        if (b["local"].type != Bson.Type.undefined)
+        // Absent and explicitly-null both mean "no provenance": opIndex on
+        // a missing key yields null-typed Bson, not undefined. Treating
+        // null as false would rewrite legacy docs as explicit-false on
+        // the next save (see the localProvenance invariant above).
+        if (b["local"].type != Bson.Type.undefined && b["local"].type != Bson.Type.null_)
             r.local = b["local"].type == Bson.Type.bool_ && b["local"].get!bool;
         return r;
     }
@@ -288,7 +292,8 @@ unittest {
     const back = UploadRecord.fromBson(b);
     assert(back == r);
     assert(b["deleted"].get!bool == false);
-    assert(b["local"].type == Bson.Type.undefined);
+    // Absent key reads back null-typed (not undefined) via opIndex.
+    assert(b["local"].type == Bson.Type.undefined || b["local"].type == Bson.Type.null_);
     assert(!back.hasLocalProvenance);
     r.local = true;
     auto managed = UploadRecord.fromBson(r.toBson());
