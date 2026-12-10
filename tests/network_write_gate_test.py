@@ -25,8 +25,14 @@ def gate_constant(name):
     return int(re.search(rf"^enum {name} = ([0-9]+);$", GATE_SOURCE, re.MULTILINE)[1])
 
 
+def gate_string(name):
+    return re.search(rf'^enum {name} = "([^"]+)";$', GATE_SOURCE, re.MULTILINE)[1]
+
+
 STANDARD_LIMIT = gate_constant("NETWORK_WRITER_LIMIT")
 LIFECYCLE_LIMIT = STANDARD_LIMIT + gate_constant("NETWORK_CONNECTION_RESERVE")
+HB_PREFIX = gate_string("NETWORK_WRITER_HEARTBEAT_PREFIX")
+HB_TTL = gate_constant("NETWORK_WRITER_HEARTBEAT_TTL_SECONDS")
 NATIVE_TEST_BIN = os.environ.get("NETWORK_WRITE_TEST_BIN")
 
 
@@ -83,6 +89,16 @@ class NetworkAdmissionTest(unittest.TestCase):
         self.assertEqual(self.redis("SADD", WRITERS, *sorted(tokens)), str(count))
         return tokens
 
+    def seed_live(self, count, start=0):
+        # Fixture tokens that look live: a heartbeat key per member, exactly
+        # what the D writer mints on admission. Raw seed() members model
+        # tokens orphaned by a past restart/crash.
+        tokens = {f"live-{i:03d}" for i in range(start, start + count)}
+        self.assertEqual(self.redis("SADD", WRITERS, *sorted(tokens)), str(count))
+        for token in sorted(tokens):
+            self.assertEqual(self.redis("SET", HB_PREFIX + token, "1", "EX", str(HB_TTL)), "OK")
+        return tokens
+
     def admit(self, token, ceiling=None):
         bounds = [] if ceiling is None else [str(ceiling), str(STANDARD_LIMIT)]
         return self.redis("EVAL", self.script, "2", EXCLUSION, WRITERS, token, *bounds)
@@ -97,10 +113,25 @@ class NetworkAdmissionTest(unittest.TestCase):
         self.assertEqual(self.redis("TTL", WRITERS), "-1")
 
     def test_last_standard_slot_is_512(self):
-        old = self.seed(511)
+        old = self.seed_live(511)
         self.assertEqual(self.admit("last", STANDARD_LIMIT), "admitted")
         self.assertEqual(self.admit("overflow", STANDARD_LIMIT), "saturated")
         self.assertEqual(self.members(), old | {"last"})
+
+    def test_saturated_gate_reaps_orphans_without_heartbeat(self):
+        # Restart-orphaned tokens (no heartbeat key) must not wedge the gate:
+        # saturation reaps them and admits instead of refusing.
+        self.seed(511)
+        self.assertEqual(self.admit("last", STANDARD_LIMIT), "admitted")
+        self.assertEqual(self.admit("overflow", STANDARD_LIMIT), "admitted")
+        self.assertEqual(self.members(), {"last", "overflow"})
+        self.assertGreater(int(self.redis("TTL", HB_PREFIX + "overflow")), 0)
+
+    def test_saturated_reap_keeps_live_records(self):
+        old = self.seed_live(511)
+        self.seed(1)
+        self.assertEqual(self.admit("overflow", STANDARD_LIMIT), "admitted")
+        self.assertEqual(self.members(), old | {"overflow"})
 
     def test_explicit_lifecycle_under_standard_limit_does_not_borrow(self):
         old = self.seed(STANDARD_LIMIT - 1)
@@ -115,7 +146,7 @@ class NetworkAdmissionTest(unittest.TestCase):
         self.assertEqual(self.admit("disconnect", LIFECYCLE_LIMIT), "collision")
 
     def test_lifecycle_limit_is_bounded(self):
-        old = self.seed(527)
+        old = self.seed_live(527)
         self.assertEqual(self.admit("last", LIFECYCLE_LIMIT), "reserved")
         self.assertEqual(self.admit("overflow", LIFECYCLE_LIMIT), "saturated")
         self.assertEqual(self.members(), old | {"last"})
