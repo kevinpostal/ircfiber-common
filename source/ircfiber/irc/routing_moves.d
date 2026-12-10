@@ -18,6 +18,14 @@ import ircfiber.network_write_gate : NetworkWriteUnavailableException, NetworkWr
 public enum NETWORK_ROUTING_LEASE_TTL_SECONDS = 90;
 private enum MOVE_FENCE_SECONDS = 120;
 private enum MOVE_RESULT_SECONDS = 86_400;
+/// Drop-tail bound for per-network command queues (`irc:cmd:<server>:<net>`).
+/// A network whose engine consumer is gone (dead upstream, retired
+/// assignment) must not accumulate pushes without bound: 2026-12-10 saw
+/// 16k stale `bnc_monitor` replaces behind one dead consumer. Order is
+/// preserved for everything the consumer will actually process.
+public enum CMD_QUEUE_MAX_ITEMS = 1000;
+/// Orphaned queues (no consumer left to BLPOP, no further pushes) self-clean.
+public enum CMD_QUEUE_TTL_SECONDS = 604_800;
 
 class RoutingMoveConflictException : Exception {
     this(string message = "Routing move conflicts with current placement") { super(message); }
@@ -185,9 +193,13 @@ private bool enqueueRoutingCommandUnchecked(RedisDatabase db, string networkId,
 if ARGV[4] == '1' and redis.call('EXISTS', 'irc:holder:maintenance:write-exclusion') ~= 0 then return 'maintenance' end
 local owner = redis.call('HGET', KEYS[1], ARGV[1])
 if not owner or owner == '' then return '0' end
-redis.call('RPUSH', ARGV[2] .. owner .. ':' .. ARGV[1], ARGV[3])
+local queue = ARGV[2] .. owner .. ':' .. ARGV[1]
+redis.call('RPUSH', queue, ARGV[3])
+redis.call('LTRIM', queue, 0, tonumber(ARGV[5]) - 1)
+redis.call('EXPIRE', queue, ARGV[6])
 return '1'
-LUA", [RedisKeys.networkAssignments()], [networkId, "irc:cmd:", commandJson, connectionEffect ? "1" : "0"]);
+LUA", [RedisKeys.networkAssignments()], [networkId, "irc:cmd:", commandJson, connectionEffect ? "1" : "0",
+                CMD_QUEUE_MAX_ITEMS.to!string, CMD_QUEUE_TTL_SECONDS.to!string]);
         if (reply.empty) throw new RoutingMoveUnavailableException();
         if (reply.front == "maintenance") throw new NetworkWriteUnavailableException();
         return reply.front == "1";
