@@ -518,6 +518,26 @@ HubFolder[] sanitizeHubFolders(Json input) {
     return result;
 }
 
+/// Hub controls the user can move between the web hub rail and the sidebar
+/// footer: the account-menu gear, Voice rooms and the Community fund.
+immutable string[] HUB_SLOTS = ["settings", "voice", "fund"];
+
+/// Validates a client-supplied sidebar-footer layout: known `HUB_SLOTS` ids
+/// only, each once, in the client's order. Never throws.
+string[] sanitizeHubFooter(Json input) {
+    string[] result;
+    if (input.type != Json.Type.array)
+        return result;
+    foreach (entry; input) {
+        if (entry.type != Json.Type.string)
+            continue;
+        const id = entry.get!string;
+        if (HUB_SLOTS.canFind(id) && !result.canFind(id))
+            result ~= id;
+    }
+    return result;
+}
+
 /// User preference settings.
 struct UserPreferences {
     /// Pinned channels in "networkId:#channel" format.
@@ -552,6 +572,19 @@ struct UserPreferences {
     /// through POST /api/me/hub-folders, fanned out as a `hubFolders`
     /// pref_update like networkOrder.
     HubFolder[] hubFolders;
+
+    /// Hub controls placed in the sidebar footer, in column order (`HUB_SLOTS`
+    /// ids); the others sit at the foot of the hub rail. Meaningful only while
+    /// `hubFooterSet`: unset is the client's default layout, so an empty list
+    /// (everything in the rail) stays distinct from "never customized".
+    /// POST /api/me/hub-footer, fanned out as a `hubFooter` pref_update.
+    string[] hubFooter;
+    bool hubFooterSet;
+
+    /// `hubFooter` on the wire: the ordered list, or JSON null while unset.
+    Json hubFooterJson() const {
+        return hubFooterSet ? stringArrayJson(hubFooter) : Json(null);
+    }
 
     /// IRCCloud-style ignore masks (nick!user@host globs), synced across
     /// devices. One global list (deliberate deviation from IRCCloud's
@@ -695,6 +728,7 @@ struct UserPreferences {
         j["conversationsCollapsed"] = cc;
         j["networkOrder"] = networkOrder is null ? Json.emptyArray : serializeToJson(networkOrder);
         j["hubFolders"] = hubFolders is null ? Json.emptyArray : serializeToJson(hubFolders);
+        j["hubFooter"] = hubFooterJson();
         j["ignores"] = ignores is null ? Json.emptyArray : serializeToJson(ignores);
         auto bp = Json.emptyObject;
         foreach (k, v; bufferPrefs)
@@ -840,6 +874,15 @@ struct UserPreferences {
                 p.hubFolders = sanitizeHubFolders(*hf);
             else {
                 logFieldInvalid(userId, "hubFolders", hf.type, "array");
+                needsRepair = true;
+            }
+        }
+        if (auto hl = "hubFooter" in json) {
+            if (hl.type == Json.Type.array) {
+                p.hubFooter = sanitizeHubFooter(*hl);
+                p.hubFooterSet = true;
+            } else if (hl.type != Json.Type.null_) {
+                logFieldInvalid(userId, "hubFooter", hl.type, "array or null");
                 needsRepair = true;
             }
         }
@@ -2323,6 +2366,26 @@ unittest {
     assert(clean[1].id == "b" && clean[1].networkIds == ["n3"], "a network already claimed by another folder is dropped");
     assert(clean[1].expanded, "folders default to expanded");
     assert(sanitizeHubFolders(Json.emptyObject).length == 0);
+}
+
+@("hubFooter round-trips, keeps unset apart from empty, and drops unknown or repeated slots")
+unittest {
+    UserPreferences prefs;
+    assert(prefs.toJson()["hubFooter"].type == Json.Type.null_, "unset is null on the wire");
+    assert(!UserPreferences.fromJson(prefs.toJson()).prefs.hubFooterSet);
+
+    prefs.hubFooterSet = true;
+    auto empty = UserPreferences.fromJson(prefs.toJson()).prefs;
+    assert(empty.hubFooterSet && empty.hubFooter.length == 0, "an empty footer is a choice, not the default");
+
+    prefs.hubFooter = ["voice", "settings"];
+    const back = UserPreferences.fromJson(prefs.toJson()).prefs;
+    assert(back.hubFooterSet);
+    assert(back.hubFooter == ["voice", "settings"], "column order is kept");
+
+    const clean = sanitizeHubFooter(parseJsonString(`["fund", "nope", "fund", 7, "settings"]`));
+    assert(clean == ["fund", "settings"]);
+    assert(sanitizeHubFooter(Json.emptyObject).length == 0);
 }
 
 @("prefsRepo.load self-heals a corrupt blob by deleting the key")
