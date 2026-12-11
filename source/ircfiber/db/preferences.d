@@ -519,16 +519,21 @@ HubFolder[] sanitizeHubFolders(Json input) {
 }
 
 /// Hub controls the user can move between the web hub rail and the sidebar
-/// footer: the account-menu gear, Voice rooms and the Community fund.
-immutable string[] HUB_SLOTS = ["settings", "voice", "fund"];
+/// footer: Home, Friends & DMs, Activity, the account-menu gear, Voice rooms
+/// and the Community fund.
+immutable string[] HUB_SLOTS = ["home", "dms", "activity", "settings", "voice", "fund"];
+/// Most controls the sidebar footer holds (beside the hub toggle).
+enum HUB_FOOTER_MAX = 4;
 
 /// Validates a client-supplied sidebar-footer layout: known `HUB_SLOTS` ids
-/// only, each once, in the client's order. Never throws.
+/// only, each once, in the client's order, at most `HUB_FOOTER_MAX`. Never throws.
 string[] sanitizeHubFooter(Json input) {
     string[] result;
     if (input.type != Json.Type.array)
         return result;
     foreach (entry; input) {
+        if (result.length >= HUB_FOOTER_MAX)
+            break;
         if (entry.type != Json.Type.string)
             continue;
         const id = entry.get!string;
@@ -2383,8 +2388,10 @@ unittest {
     assert(back.hubFooterSet);
     assert(back.hubFooter == ["voice", "settings"], "column order is kept");
 
-    const clean = sanitizeHubFooter(parseJsonString(`["fund", "nope", "fund", 7, "settings"]`));
-    assert(clean == ["fund", "settings"]);
+    const clean = sanitizeHubFooter(parseJsonString(`["fund", "nope", "fund", 7, "home"]`));
+    assert(clean == ["fund", "home"]);
+    const capped = sanitizeHubFooter(parseJsonString(`["home", "dms", "activity", "settings", "voice", "fund"]`));
+    assert(capped == ["home", "dms", "activity", "settings"], "the footer keeps its first HUB_FOOTER_MAX controls");
     assert(sanitizeHubFooter(Json.emptyObject).length == 0);
 }
 
