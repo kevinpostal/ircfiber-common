@@ -84,6 +84,41 @@ final class HistoryRetentionRepository {
         return doc.isNull ? Nullable!HistoryPolicy.init : Nullable!HistoryPolicy(decodePolicy(doc, ownerId));
     }
 
+    /// Owner IDs with a verified donation (`donorPro`). Empty input does no
+    /// I/O. At most 50 owners are queried; each is validated. One `find`
+    /// with `donorPro:true` and an `_id` projection, majority read.
+    string[] donorOwners(string[] ownerIds) {
+        if (ownerIds.length == 0) return [];
+        auto ids = ownerIds.length > 50 ? ownerIds[0 .. 50] : ownerIds;
+        foreach (id; ids) validateOwner(id);
+        Bson[] inList;
+        foreach (id; ids) inList ~= Bson(id);
+        auto command = Bson.emptyObject;
+        command["find"] = Bson(policies);
+        command["filter"] = Bson(["_id": Bson(["$in": Bson(inList)]),
+            "donorPro": Bson(true)]);
+        command["projection"] = Bson(["_id": Bson(1)]);
+        command["limit"] = Bson(cast(long) ids.length);
+        command["singleBatch"] = Bson(true);
+        command["maxTimeMS"] = Bson(5000);
+        command["readConcern"] = Bson(["level": Bson("majority")]);
+        auto reply = run(command);
+        auto cursor = reply["cursor"];
+        requireData(cursor.type == Bson.Type.object
+            && cursor["ns"].type == Bson.Type.string
+            && cursor["ns"].get!string == database.name ~ "." ~ policies
+            && integer(cursor["id"]) == 0
+            && cursor["firstBatch"].type == Bson.Type.array
+            && cursor["firstBatch"].length <= ids.length);
+        string[] result;
+        foreach (doc; cursor["firstBatch"]) {
+            requireData(doc.type == Bson.Type.object
+                && doc["_id"].type == Bson.Type.string);
+            result ~= doc["_id"].get!string;
+        }
+        return result;
+    }
+
     /// Explicit migration seeding. Normal notices cannot precede completion
     /// of historical donor reconciliation. Pro rows may be seeded beforehand.
     HistoryPolicy initializeExistingPolicy(string ownerId, bool manualPro,

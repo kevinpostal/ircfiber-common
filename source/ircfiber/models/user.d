@@ -57,6 +57,12 @@ struct User {
     /// `UserRepository.setTestAccount` changes it; `update` never writes it,
     /// so a stale copy cannot undo an admin change.
     bool isTestAccount = false;
+    /// Per-user fund-nudge opt-out set in the admin user page. Missing key
+    /// reads as false; only `setFundNudgeExempt` changes it.
+    bool fundNudgeExempt = false;
+    /// The account hides its public Supporter badge. Missing key reads as
+    /// false; only `setSupporterBadgeHidden` changes it.
+    bool supporterBadgeHidden = false;
     /// The account creation time
     SysTime createdAt;
     /// IP history (de-duplicated list of login IPs)
@@ -103,6 +109,8 @@ struct User {
             "emailUnsubscribed": Json(emailUnsubscribed),
             "nickservPasswordCustom": Json(nickservPasswordCustom),
             "isTestAccount": Json(isTestAccount),
+            "fundNudgeExempt": Json(fundNudgeExempt),
+            "supporterBadgeHidden": Json(supporterBadgeHidden),
             "oauthIdentities": Json(ids)
         ]);
     }
@@ -139,6 +147,10 @@ struct User {
             u.nickservPasswordCustom = (*pr).get!bool;
         if (auto pr = "isTestAccount" in json)
             u.isTestAccount = (*pr).get!bool;
+        if (auto pr = "fundNudgeExempt" in json)
+            u.fundNudgeExempt = (*pr).get!bool;
+        if (auto pr = "supporterBadgeHidden" in json)
+            u.supporterBadgeHidden = (*pr).get!bool;
         // Missing key (pre-OAuth rows) reads as []: unlinked.
         if (auto pr = "oauthIdentities" in json) {
             try {

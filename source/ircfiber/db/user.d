@@ -196,7 +196,8 @@ final class UserRepository {
 
     /// Updates an existing user account. `$set` rather than a replace so
     /// fields outside `User` (the bouncer token) survive profile edits.
-    /// `isTestAccount` is not written: only `setTestAccount` changes it.
+    /// `isTestAccount`, `fundNudgeExempt` and `supporterBadgeHidden` are not
+    /// written: only their single-field setters change them.
     void update(User user) {
         collection.updateOne(["id": user.id.toString()], Bson(["$set": userToBson(user)]));
     }
@@ -208,6 +209,22 @@ final class UserRepository {
         return collection.updateOne(
             Bson(["id": Bson(id.toString())]),
             Bson(["$set": Bson(["isTestAccount": Bson(value)])])).matchedCount > 0;
+    }
+
+    /// Atomically sets the per-user fund-nudge opt-out. False when no user
+    /// has `id`; throws on database errors.
+    bool setFundNudgeExempt(UUID id, bool value) {
+        return collection.updateOne(
+            Bson(["id": Bson(id.toString())]),
+            Bson(["$set": Bson(["fundNudgeExempt": Bson(value)])])).matchedCount > 0;
+    }
+
+    /// Atomically sets whether the account hides its public Supporter badge.
+    /// False when no user has `id`; throws on database errors.
+    bool setSupporterBadgeHidden(UUID id, bool value) {
+        return collection.updateOne(
+            Bson(["id": Bson(id.toString())]),
+            Bson(["$set": Bson(["supporterBadgeHidden": Bson(value)])])).matchedCount > 0;
     }
 
     /// Atomically adds (`enabled`) or removes the exact `services-manager`
@@ -506,6 +523,8 @@ final class UserRepository {
         try { if (doc["emailUnsubscribed"].type == Bson.Type.bool_) u.emailUnsubscribed = doc["emailUnsubscribed"].get!bool; } catch (Exception) {}
         try { if (doc["nickservPasswordCustom"].type == Bson.Type.bool_) u.nickservPasswordCustom = doc["nickservPasswordCustom"].get!bool; } catch (Exception) {}
         try { if (doc["isTestAccount"].type == Bson.Type.bool_) u.isTestAccount = doc["isTestAccount"].get!bool; } catch (Exception) {}
+        try { if (doc["fundNudgeExempt"].type == Bson.Type.bool_) u.fundNudgeExempt = doc["fundNudgeExempt"].get!bool; } catch (Exception) {}
+        try { if (doc["supporterBadgeHidden"].type == Bson.Type.bool_) u.supporterBadgeHidden = doc["supporterBadgeHidden"].get!bool; } catch (Exception) {}
         // Missing key (pre-OAuth rows) reads as []: unlinked.
         try {
             if (doc["oauthIdentities"].type == Bson.Type.array)
