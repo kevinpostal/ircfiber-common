@@ -545,6 +545,37 @@ unittest {
     assert(json["m"].get!string == "abc123");
 }
 
+@("IRCRawEvent toCompactJson ships batch/label/time/typing projections")
+unittest {
+    // Registry audit lock for the remaining tag shapes: `batch` (chathistory,
+    // multiline, netsplit batches), `label` (labeled-response), `time`
+    // (server-time resolves into timestampMs, shipped as `t`), `+typing`.
+    auto batched = IRCRawEvent("libera", "PRIVMSG");
+    batched.addTag("batch", "h1");
+    assert(batched.toCompactJson()["batch"].get!string == "h1");
+    auto unbatched = IRCRawEvent("libera", "PRIVMSG");
+    assert(("batch" in unbatched.toCompactJson()) is null);
+
+    auto labeled = IRCRawEvent("libera", "PRIVMSG");
+    labeled.addTag("label", "lbl-1");
+    assert(labeled.toCompactJson()["l"].get!string == "lbl-1");
+    auto unlabeled = IRCRawEvent("libera", "PRIVMSG");
+    assert(("l" in unlabeled.toCompactJson()) is null);
+
+    auto timed = IRCRawEvent("libera", "TAGMSG");
+    timed.timestampMs = 1577836800000L;
+    assert(timed.toCompactJson()["t"].get!long == 1577836800000L);
+
+    auto typing = IRCRawEvent("libera", "TAGMSG");
+    typing.addTag("+typing", "active");
+    assert(typing.toCompactJson()["typing"].get!string == "active");
+    auto done = IRCRawEvent("libera", "TAGMSG");
+    done.addTag("+typing", "done");
+    assert(done.toCompactJson()["typing"].get!string == "done");
+    auto quiet = IRCRawEvent("libera", "TAGMSG");
+    assert(("typing" in quiet.toCompactJson()) is null);
+}
+
 @("IRCRawEvent toCompactJson ships account-tag as 'a'")
 unittest {
     auto event = IRCRawEvent("libera", "PRIVMSG");
