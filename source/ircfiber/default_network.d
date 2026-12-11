@@ -381,7 +381,7 @@ version (RoutingPolicyTest) {
         import ircfiber.irc.routing_moves : RoutingMove, loadRoutingMove, failRoutingMove,
             enqueueRoutingCommand;
         import ircfiber.network_write_gate : NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY, NETWORK_WRITER_LIMIT,
-            networkMutationAdmittedForTest, networkMutationRepliedForTest,
+            NETWORK_WRITER_HEARTBEAT_PREFIX, networkMutationAdmittedForTest, networkMutationRepliedForTest,
             networkRedisMutationRepliedForTest;
 
         auto db = redis.getDb();
@@ -415,6 +415,8 @@ version (RoutingPolicyTest) {
             // proof's captured uncertainty/saturation tokens, never the set.
             foreach (token; tokens) db.srem(NETWORK_WRITERS_KEY, token);
             foreach (token; saturated) db.srem(NETWORK_WRITERS_KEY, token);
+            foreach (token; tokens) db.del(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token);
+            foreach (token; saturated) db.del(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token);
             foreach (id; ids) {
                 db.hdel(RedisKeys.networkAssignments(), id);
                 db.del(RedisKeys.lease(id), RedisKeys.routingMove(id),
@@ -585,6 +587,10 @@ LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], operation);
             const token = operation ~ "-saturation-" ~ i.to!string;
             saturated ~= token;
             db.sadd(NETWORK_WRITERS_KEY, token);
+            // Fixture tokens must look live: the saturated path reaps members
+            // with no heartbeat key (orphaned by a past restart/crash).
+            db.set(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token, "1");
+            db.expire(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token, 3600);
         }
         runNetworkWrite!void(db, (ref NetworkWriter writer) {
             enforce(db.scard(NETWORK_WRITERS_KEY) == NETWORK_WRITER_LIMIT, "Outer writer must occupy final slot");
@@ -601,6 +607,8 @@ LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], operation);
         const finalSlot = operation ~ "-saturation-" ~ (NETWORK_WRITER_LIMIT - 1).to!string;
         saturated ~= finalSlot;
         db.sadd(NETWORK_WRITERS_KEY, finalSlot);
+        db.set(NETWORK_WRITER_HEARTBEAT_PREFIX ~ finalSlot, "1");
+        db.expire(NETWORK_WRITER_HEARTBEAT_PREFIX ~ finalSlot, 3600);
         const pendingRecovery = randomUUID().toString();
         ids ~= pendingRecovery;
         db.hset(RedisKeys.serverAssignments(source), pendingRecovery, source);

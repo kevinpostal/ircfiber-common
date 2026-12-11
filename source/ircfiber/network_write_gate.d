@@ -14,6 +14,14 @@ enum NETWORK_WRITE_EXCLUSION_KEY = "irc:holder:maintenance:write-exclusion";
 enum NETWORK_WRITERS_KEY = "irc:holder:maintenance:writers";
 enum NETWORK_WRITER_LIMIT = 512;
 enum NETWORK_CONNECTION_RESERVE = 16;
+/// Liveness heartbeat for one admitted writer token. The writers SET itself
+/// keeps its no-expiry contract (uncertain writers are retained evidence),
+/// but every token minted by current code also owns one of these TTL keys,
+/// so a restart/crash that orphans tokens is detectable: a member with no
+/// heartbeat key has no live writer behind it. Reaped only on the saturated
+/// path, never during normal admission.
+enum NETWORK_WRITER_HEARTBEAT_PREFIX = "irc:holder:maintenance:writers:hb:";
+enum NETWORK_WRITER_HEARTBEAT_TTL_SECONDS = 3600;
 
 /// Only explicit connection lifecycle call sites can consume the bounded
 /// reserve. All writers occupy the same roster for holder maintenance.
@@ -24,9 +32,25 @@ if redis.call('EXISTS', KEYS[1]) ~= 0 then return {'maintenance'} end
 local limit = tonumber(ARGV[2])
 local ordinary = tonumber(ARGV[3])
 if not limit or not ordinary then return {'invalid'} end
+-- Heartbeat keying is optional for raw-script callers (the Python admission
+-- probe exercises the gate without it); the D writer always passes both.
+local hbPrefix = ARGV[4] or 'irc:holder:maintenance:writers:hb:'
+local hbTtl = tonumber(ARGV[5]) or 3600
 local writers = redis.call('SCARD', KEYS[2])
-if writers >= limit then return {'saturated'} end
+if writers >= limit then
+  -- Orphaned tokens (process died without SREM) would otherwise wedge the
+  -- gate at saturation forever. A member with no heartbeat key has no live
+  -- writer: reap it and recount once before refusing.
+  for _, token in ipairs(redis.call('SMEMBERS', KEYS[2])) do
+    if redis.call('EXISTS', hbPrefix .. token) == 0 then
+      redis.call('SREM', KEYS[2], token)
+    end
+  end
+  writers = redis.call('SCARD', KEYS[2])
+  if writers >= limit then return {'saturated'} end
+end
 if redis.call('SADD', KEYS[2], ARGV[1]) ~= 1 then return {'collision'} end
+redis.call('SET', hbPrefix .. ARGV[1], '1', 'EX', hbTtl)
 if writers >= ordinary then return {'reserved'} end
 return {'admitted'}
 LUA";
@@ -77,7 +101,8 @@ struct NetworkWriter {
         try {
             auto result = db.eval!string(NETWORK_WRITER_BEGIN_SCRIPT,
                 [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY],
-                [token, limit.to!string, NETWORK_WRITER_LIMIT.to!string]);
+                [token, limit.to!string, NETWORK_WRITER_LIMIT.to!string,
+                    NETWORK_WRITER_HEARTBEAT_PREFIX, NETWORK_WRITER_HEARTBEAT_TTL_SECONDS.to!string]);
             version (RoutingPolicyTest) {
                 if (networkWriterAdmissionRepliedForTest !is null) networkWriterAdmissionRepliedForTest(token);
             }
@@ -118,6 +143,8 @@ struct NetworkWriter {
                     if (networkWriterReleasingForTest !is null) networkWriterReleasingForTest(token);
                 }
                 db.srem(NETWORK_WRITERS_KEY, token);
+                try db.del(NETWORK_WRITER_HEARTBEAT_PREFIX ~ token);
+                catch (Exception) {}
                 return;
             } catch (Exception) {
                 // Do not mask an acknowledged application result.

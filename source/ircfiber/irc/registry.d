@@ -21,7 +21,8 @@ import ircfiber.irc.routing_moves : requestNetworkMove, networkMoveFenced,
     RoutingMoveConflictException, NETWORK_ROUTING_LEASE_TTL_SECONDS;
 import ircfiber.netaddr : canonicalHost;
 import ircfiber.network_write_gate : NetworkWriteUnavailableException, NetworkWriter,
-    runNetworkWrite, runNetworkRedisMutation, NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY;
+    runNetworkWrite, runNetworkRedisMutation, NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY,
+    NETWORK_WRITER_HEARTBEAT_PREFIX;
 
 /// Summary of connections per IRC host for the admin dashboard.
 struct HostConnectionSummary {
@@ -794,10 +795,21 @@ local lockType = redis.call('TYPE', KEYS[1]).ok
 local writersType = redis.call('TYPE', KEYS[2]).ok
 if lockType ~= 'none' and lockType ~= 'string' then return 'unknown' end
 if writersType ~= 'none' and writersType ~= 'set' then return 'unknown' end
-if lockType ~= 'none' or redis.call('SCARD', KEYS[2]) ~= 0 then return 'busy' end
+if lockType ~= 'none' then return 'busy' end
+if redis.call('SCARD', KEYS[2]) ~= 0 then
+  -- Orphaned writer tokens (see network_write_gate heartbeats) must not
+  -- wedge retirement behind a roster no live process owns. Reap members
+  -- with no heartbeat key, then recheck once.
+  for _, dead in ipairs(redis.call('SMEMBERS', KEYS[2])) do
+    if redis.call('EXISTS', ARGV[2] .. dead) == 0 then
+      redis.call('SREM', KEYS[2], dead)
+    end
+  end
+  if redis.call('SCARD', KEYS[2]) ~= 0 then return 'busy' end
+end
 if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', 15) then return 'acquired' end
 return 'busy'
-LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], [token]);
+LUA", [NETWORK_WRITE_EXCLUSION_KEY, NETWORK_WRITERS_KEY], [token, NETWORK_WRITER_HEARTBEAT_PREFIX]);
         if (acquired.empty || acquired.front != "acquired") return false;
         scope(exit) releaseMissingAssignmentFence(token);
         if (!repository.isDurablyAbsent(networkId) || !physicalAbsent()) return false;
