@@ -18,18 +18,26 @@ struct FriendRecord {
     string nick;
     string nickKey;
     long createdAt; // Unix milliseconds
+    /// Free-text per-friend note, shown under the nick in People.
+    string note = "";
 
     Bson toBson() const @trusted {
         return Bson([
             "_id": Bson(id), "userId": Bson(userId), "networkId": Bson(networkId),
             "nick": Bson(nick), "nickKey": Bson(nickKey), "createdAt": Bson(createdAt),
+            "note": Bson(note),
         ]);
     }
 
     static FriendRecord fromBson(Bson b) @trusted {
+        string note = "";
+        try {
+            if (b["note"].type == Bson.Type.string) note = b["note"].get!string;
+        } catch (Exception) {
+        }
         return FriendRecord(b["_id"].get!string, b["userId"].get!string,
             b["networkId"].get!string, b["nick"].get!string, b["nickKey"].get!string,
-            b["createdAt"].get!long);
+            b["createdAt"].get!long, note);
     }
 }
 
@@ -52,6 +60,20 @@ string validateFriendNick(string nick) @safe {
     return "";
 }
 
+enum MAX_FRIEND_NOTE_BYTES = 2000;
+
+/// Empty clears the note. Single line, no control characters.
+string validateFriendNote(string note) @safe {
+    if (note.length > MAX_FRIEND_NOTE_BYTES) return "too_long";
+    try {
+        foreach (dchar c; note) {
+            if (c < 0x20) return "bad_char";
+        }
+    } catch (UTFException) {
+        return "bad_char";
+    }
+    return "";
+}
 final class FriendRepository {
     private enum collectionName = "friends";
     private MongoCollection collection;
@@ -117,6 +139,19 @@ final class FriendRepository {
         return doc.isNull ? FriendRecord.init : FriendRecord.fromBson(doc);
     }
 
+    FriendRecord getById(string userId, string id) @trusted {
+        auto doc = collection.findOne(Bson(["_id": Bson(id), "userId": Bson(userId)]));
+        return doc.isNull ? FriendRecord.init : FriendRecord.fromBson(doc);
+    }
+
+    /// Sets the free-text note; returns false when the friend is not yours.
+    bool setNote(string userId, string id, string note) @trusted {
+        auto result = collection.updateOne(
+            Bson(["_id": Bson(id), "userId": Bson(userId)]),
+            Bson(["$set": Bson(["note": Bson(note)])]));
+        return result.modifiedCount > 0;
+    }
+
     long deleteByNetwork(string userId, string networkId) @trusted {
         return collection.deleteMany(Bson(["userId": Bson(userId), "networkId": Bson(networkId)])).deletedCount;
     }
@@ -130,6 +165,28 @@ final class FriendRepository {
 unittest {
     const record = FriendRecord("friend-1", "user-1", "net-1", "Nick[", "nick{", 1_765_000_000_000L);
     assert(FriendRecord.fromBson(record.toBson()) == record);
+}
+
+@("FriendRecord round-trips its note, old rows default to empty")
+unittest {
+    auto noted = FriendRecord("friend-2", "user-1", "net-1", "Nick[", "nick{", 1_765_000_000_000L, "met at FOSDEM");
+    assert(FriendRecord.fromBson(noted.toBson()) == noted);
+    auto legacy = Bson([
+        "_id": Bson("friend-3"), "userId": Bson("user-1"), "networkId": Bson("net-1"),
+        "nick": Bson("Oak"), "nickKey": Bson("oak"), "createdAt": Bson(1_765_000_000_000L),
+    ]);
+    assert(FriendRecord.fromBson(legacy).note == "");
+}
+
+@("Friend notes accept one line of text")
+unittest {
+    assert(validateFriendNote("") == "");
+    assert(validateFriendNote("met at FOSDEM, likes lisp") == "");
+    assert(validateFriendNote("two\nlines") == "bad_char");
+    assert(validateFriendNote("tab\there") == "bad_char");
+    char[2001] big;
+    big[] = 'x';
+    assert(validateFriendNote(big[].idup) == "too_long");
 }
 
 @("Friend nicks reject unusable MONITOR targets")
