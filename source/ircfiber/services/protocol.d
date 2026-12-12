@@ -315,10 +315,15 @@ bool permitsUnauthenticated(ServiceAction action) pure nothrow {
     }
 }
 
+/// Actions whose command can change this connection's services login: the
+/// transport records server-stated login changes into their frames instead
+/// of cancelling them. LOGOUT ends the login; DROP of the account's last
+/// nick deletes the account and with it the login.
 bool isAuthentication(ServiceAction action) pure nothrow {
     return action == ServiceAction.accountIdentify || action == ServiceAction.accountRegister
         || action == ServiceAction.accountConfirm || action == ServiceAction.accountGroup
-        || action == ServiceAction.accountRecover;
+        || action == ServiceAction.accountRecover || action == ServiceAction.accountLogout
+        || action == ServiceAction.accountDrop;
 }
 
 /// Anope tokenizes command parameters; reject text it would silently normalize.
