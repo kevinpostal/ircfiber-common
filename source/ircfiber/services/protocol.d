@@ -18,6 +18,8 @@ enum ServiceAction {
     botList, botInfo, botAssign, botUnassign, botGreet, botFantasy,
     accountInfo, accountIdentify, accountRegister, accountConfirm, accountGroups, accountGroup,
     accountRecover, accountPrivacy,
+    accountSettings, accountSet, accountConfirmEmail, accountUngroup, accountDrop, accountLogout,
+    accountCertList, accountCertDel, accountAjoinList, accountAjoinAdd, accountAjoinDel, accountAlist,
     hostInfo, hostRequest, hostOn, hostOff,
     memoList, memoRead, memoSend, memoDelete,
     memoIgnoreList, memoIgnoreAdd, memoIgnoreRemove, memoSettings, memoLimitSet,
@@ -32,6 +34,8 @@ enum ServicePermission { allowed, service_checked, denied, unknown, unsupported 
 enum AccessProvider { xop, access, flags }
 enum LockChange { add, remove, set }
 enum PrivacyField { email, status, mask, quit }
+/// `unlisted` is NickServ `SET PRIVATE` (`private` is a D keyword).
+enum AccountSetOption { display, protect, autoop, keepmodes, unlisted, greet, language, email }
 
 struct EmptyParams {}
 struct ChannelParams { string channel; }
@@ -50,6 +54,13 @@ struct ConfirmParams { string code; string account; }
 struct GroupParams { string account; string password; }
 struct RecoverParams { string nick; string password; }
 struct PrivacyParams { PrivacyField field; bool enabled; }
+/// `value` may be empty only for greet/language (unset to the network default).
+struct AccountSetParams { AccountSetOption option; string value; }
+struct EmailCodeParams { string code; }
+struct NickParams { string nick; }
+struct FingerprintParams { string fingerprint; }
+struct AjoinAddParams { string channels; string key; }
+struct AjoinDelParams { string channel; }
 struct HostRequestParams { string host; }
 struct MemoListParams { string channel; }
 struct MemoReadParams { string selection; string channel; }
@@ -263,6 +274,11 @@ ServiceId serviceFor(ServiceAction action) pure nothrow {
         case ServiceAction.accountInfo: case ServiceAction.accountIdentify: case ServiceAction.accountRegister:
         case ServiceAction.accountConfirm: case ServiceAction.accountGroups: case ServiceAction.accountGroup:
         case ServiceAction.accountRecover: case ServiceAction.accountPrivacy: return ServiceId.nickServ;
+        case ServiceAction.accountSettings: case ServiceAction.accountSet: case ServiceAction.accountConfirmEmail:
+        case ServiceAction.accountUngroup: case ServiceAction.accountDrop: case ServiceAction.accountLogout:
+        case ServiceAction.accountCertList: case ServiceAction.accountCertDel: case ServiceAction.accountAjoinList:
+        case ServiceAction.accountAjoinAdd: case ServiceAction.accountAjoinDel: case ServiceAction.accountAlist:
+            return ServiceId.nickServ;
         case ServiceAction.hostInfo: case ServiceAction.hostRequest: case ServiceAction.hostOn:
         case ServiceAction.hostOff: case ServiceAction.hostWaiting: case ServiceAction.hostActivate:
         case ServiceAction.hostReject: return ServiceId.hostServ;
@@ -284,7 +300,8 @@ bool isMutation(ServiceAction action) pure nothrow {
         case ServiceAction.accountGroups: case ServiceAction.hostInfo: case ServiceAction.memoList:
         case ServiceAction.operStats: case ServiceAction.akillList: case ServiceAction.akillView:
         case ServiceAction.hostWaiting: case ServiceAction.globalQueue: case ServiceAction.memoIgnoreList:
-        case ServiceAction.memoSettings: return false;
+        case ServiceAction.memoSettings: case ServiceAction.accountSettings: case ServiceAction.accountCertList:
+        case ServiceAction.accountAjoinList: case ServiceAction.accountAlist: return false;
         default: return true; // READ marks a memo read; it is deliberately a mutation.
     }
 }
@@ -317,6 +334,8 @@ string servicesNativeParamRejection(const ref ServicesRequest request) {
     string key;
     if (request.action == ServiceAction.channelTopicSet) key = "topic";
     else if (request.action == ServiceAction.globalSend) key = "text";
+    else if (request.action == ServiceAction.accountSet && request.params["option"].get!string == "greet")
+        key = "value";
     else return "";
     return canonicalServicesSpacing(request.params[key].get!string) ? "" : "noncanonical_spacing";
 }
@@ -329,7 +348,9 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.hostInfo: case ServiceAction.hostOn: case ServiceAction.hostOff:
         case ServiceAction.operStats: case ServiceAction.akillList:
         case ServiceAction.hostWaiting: case ServiceAction.globalQueue: case ServiceAction.memoIgnoreList:
-        case ServiceAction.memoSettings: return decode!EmptyParams(j);
+        case ServiceAction.memoSettings: case ServiceAction.accountSettings: case ServiceAction.accountLogout:
+        case ServiceAction.accountCertList: case ServiceAction.accountAjoinList:
+        case ServiceAction.accountAlist: return decode!EmptyParams(j);
         case ServiceAction.memoList: return decode!MemoListParams(j, ["channel"]);
         case ServiceAction.channelInfo: case ServiceAction.channelAccessList:
         case ServiceAction.channelModeLockList: case ServiceAction.channelAkickList:
@@ -374,6 +395,24 @@ Json validateParams(ServiceAction action, Json j) {
         case ServiceAction.accountGroup: return decode!GroupParams(j, ["password"]);
         case ServiceAction.accountRecover: return decode!RecoverParams(j, ["password"]);
         case ServiceAction.accountPrivacy: return decode!PrivacyParams(j);
+        case ServiceAction.accountSet: {
+            auto result = decode!AccountSetParams(j, ["value"]);
+            validateAccountSetValue(result["option"].get!string.to!AccountSetOption, result["value"].get!string);
+            return result;
+        }
+        case ServiceAction.accountConfirmEmail: return decode!EmailCodeParams(j);
+        case ServiceAction.accountUngroup: case ServiceAction.accountDrop: return decode!NickParams(j);
+        case ServiceAction.accountCertDel: {
+            auto result = decode!FingerprintParams(j);
+            enforce(isFingerprintText(result["fingerprint"].get!string), "Invalid certificate fingerprint");
+            return result;
+        }
+        case ServiceAction.accountAjoinAdd: {
+            auto result = decode!AjoinAddParams(j, ["key"]);
+            validateAjoinChannels(result["channels"].get!string, result["key"].get!string);
+            return result;
+        }
+        case ServiceAction.accountAjoinDel: return decode!AjoinDelParams(j);
         case ServiceAction.hostRequest: return decode!HostRequestParams(j);
         case ServiceAction.memoRead: {
             auto result = decode!MemoReadParams(j, ["channel"]);
@@ -419,6 +458,55 @@ Json validateParams(ServiceAction action, Json j) {
     }
 }
 
+private void validateAccountSetValue(AccountSetOption option, string v) {
+    import std.regex : ctRegex, matchFirst;
+    import std.algorithm : count;
+    import std.string : indexOf;
+    enum invalid = "Invalid account setting";
+    final switch (option) {
+        case AccountSetOption.display: nickIdentifier(v, false); break;
+        case AccountSetOption.protect:
+            enforce(v == "on" || v == "off" || !matchFirst(v, ctRegex!`^[1-9][0-9]{0,4}s$`).empty, invalid);
+            break;
+        case AccountSetOption.autoop: case AccountSetOption.keepmodes: case AccountSetOption.unlisted:
+            enforce(v == "on" || v == "off", invalid);
+            break;
+        case AccountSetOption.greet: enforce(v.length <= 300 && !containsControl(v), invalid); break;
+        case AccountSetOption.language:
+            enforce(!v.length || !matchFirst(v, ctRegex!`^[a-z]{2}_[A-Z]{2}$`).empty, invalid);
+            break;
+        case AccountSetOption.email: {
+            token(v);
+            immutable at = v.indexOf('@');
+            enforce(v.length <= 254 && v.count('@') == 1 && at > 0 && at + 1 < v.length, invalid);
+            break;
+        }
+    }
+}
+
+private bool isFingerprintText(string v) pure nothrow @safe {
+    if (v.length < 16 || v.length > 191) return false;
+    foreach (c; v)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':'))
+            return false;
+    return true;
+}
+
+private void validateAjoinChannels(string channels, string key) {
+    import std.algorithm : splitter;
+    import std.ascii : toLower;
+    string[] seen;
+    foreach (channel; channels.splitter(',')) {
+        channelIdentifier(channel);
+        auto folded = new char[channel.length];
+        foreach (i, char c; channel) folded[i] = toLower(c);
+        enforce(!seen.canFind(folded), "Duplicate auto join channel");
+        seen ~= folded.idup;
+        enforce(seen.length <= 10, "Too many auto join channels");
+    }
+    enforce(!key.length || seen.length == 1, "A channel key needs exactly one channel");
+}
+
 private Json decode(T)(Json j, string[] optional = []) {
     foreach (string key, Json value; j) {
         bool known;
@@ -449,7 +537,7 @@ private Json decode(T)(Json j, string[] optional = []) {
                     || (is(T == ConfirmParams) && field == "code")) {
                 enforce(text.length <= 512 && !containsControl(text), "Invalid authentication secret");
             } else static if (field == "mask" || field == "entry" || field == "host" || field == "email"
-                    || field == "code" || field == "password")
+                    || field == "code" || field == "password" || field == "key")
                 if (text.length || !optional.canFind(field)) token(text);
             result[field] = Json(text);
         } else static if (is(F == bool)) {
@@ -641,4 +729,48 @@ private string optionalString(Json j, string key) {
         Json(["account": Json("acct"), "password": Json("legacy spaces")])));
     assertThrown(validateParams(ServiceAction.accountRegister,
         Json(["password": Json("valid"), "account": Json("*")])));
+}
+
+@("account hub parameters are strict before any NickServ line is built") unittest {
+    import std.exception : assertThrown, assertNotThrown;
+    import std.uuid : randomUUID;
+    import std.array : join;
+    import std.range : iota;
+    import std.algorithm : map;
+    auto wire = Json(["requestId": Json(randomUUID().toString), "action": Json("accountSet"),
+        "params": Json(["option": Json("protect"), "value": Json("20s")]),
+        "expectedConnectionEpoch": Json(randomUUID().toString), "expectedActorAccount": Json("alice")]);
+    auto request = ServicesRequest.fromJson(wire);
+    assert(request.action == ServiceAction.accountSet);
+    assert(request.params["option"].get!string == "protect" && request.params["value"].get!string == "20s");
+    auto back = ServicesRequest.fromJson(request.toJson());
+    assert(back.params == request.params && back.action == request.action);
+
+    Json set(string option, string value) { return Json(["option": Json(option), "value": Json(value)]); }
+    assertThrown(validateParams(ServiceAction.accountSet, set("protect", "QUICK")));
+    assertThrown(validateParams(ServiceAction.accountSet, set("protect", "0s")));
+    assertThrown(validateParams(ServiceAction.accountSet, set("email", "alice.example.com")));
+    assertThrown(validateParams(ServiceAction.accountSet, set("email", "a@b@c")));
+    assertThrown(validateParams(ServiceAction.accountSet, set("autoop", "yes")));
+    assertThrown(validateParams(ServiceAction.accountSet, set("language", "french")));
+    assertNotThrown(validateParams(ServiceAction.accountSet, set("email", "alice@example.com")));
+    assertNotThrown(validateParams(ServiceAction.accountSet, set("unlisted", "on")));
+    assertNotThrown(validateParams(ServiceAction.accountSet, Json(["option": Json("language")])));
+    assertNotThrown(validateParams(ServiceAction.accountSet, set("greet", "")));
+    assertNotThrown(validateParams(ServiceAction.accountSet, set("protect", "300s")));
+
+    assertThrown(validateParams(ServiceAction.accountAjoinAdd,
+        Json(["channels": Json("#a,#b"), "key": Json("k")])));
+    auto eleven = iota(11).map!(i => "#c" ~ i.to!string).join(",");
+    assertThrown(validateParams(ServiceAction.accountAjoinAdd, Json(["channels": Json(eleven)])));
+    assertThrown(validateParams(ServiceAction.accountAjoinAdd, Json(["channels": Json("#A,#a")])));
+    assertNotThrown(validateParams(ServiceAction.accountAjoinAdd, Json(["channels": Json("#a,#b")])));
+    assertNotThrown(validateParams(ServiceAction.accountAjoinAdd,
+        Json(["channels": Json("#a"), "key": Json("k")])));
+    assertThrown(validateParams(ServiceAction.accountCertDel, Json(["fingerprint": Json("zz")])));
+    assertNotThrown(validateParams(ServiceAction.accountCertDel,
+        Json(["fingerprint": Json("AB:CD:EF:01:23:45:67:89")])));
+    assert(!isMutation(ServiceAction.accountCertList));
+    assert(isMutation(ServiceAction.accountCertDel));
+    assert(serviceFor(ServiceAction.accountAlist) == ServiceId.nickServ);
 }

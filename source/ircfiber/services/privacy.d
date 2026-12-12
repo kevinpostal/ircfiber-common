@@ -60,6 +60,12 @@ private bool sensitiveCommand(ServiceId service, string text) @safe pure nothrow
                     const option = upperWord(rest);
                     return option == "PASSWORD" || option == "PASS" || option == "EMAIL";
                 }
+                case "AJOIN": {
+                    // AJOIN ADD <#chan> <key>: a fourth word is a channel key.
+                    if (upperWord(rest) != "ADD") return false;
+                    word(rest);
+                    return word(rest).length > 0;
+                }
                 default:
                     return false;
             }
@@ -399,6 +405,16 @@ unittest {
     assert(!sensitiveServiceLine("PRIVMSG NickServ2 :IDENTIFY x", cfg));
     assert(!sensitiveServiceLine("JOIN #identify", cfg));
     assert(!sensitiveServiceLine("", cfg));
+}
+
+@("privacy: an AJOIN entry carrying a channel key is sensitive")
+unittest {
+    ServicesConfig cfg;
+    assert(sensitiveServiceLine("PRIVMSG NickServ :AJOIN ADD #a key", cfg));
+    assert(sensitiveServiceLine("NS ajoin add #a key", cfg));
+    assert(!sensitiveServiceLine("PRIVMSG NickServ :AJOIN ADD #a", cfg));
+    assert(!sensitiveServiceLine("PRIVMSG NickServ :AJOIN LIST", cfg));
+    assert(!sensitiveServiceLine("PRIVMSG NickServ :AJOIN DEL #a", cfg));
 }
 
 @("privacy: renamed pinned services are recognised under RFC 1459 folding")
