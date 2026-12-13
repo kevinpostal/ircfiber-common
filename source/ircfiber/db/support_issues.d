@@ -743,6 +743,16 @@ final class SupportIssueRepository {
         return res.deletedCount > 0;
     }
 
+    /// Rewrites the denormalized display copies of a renamed website user:
+    /// `reporterUsername` on the issues they filed, `assigneeUsername` on the
+    /// issues assigned to them. History entries keep the name of the time.
+    void renameUser(string userId, string newUsername) @trusted {
+        collection.updateMany(Bson(["userId": Bson(userId)]),
+            Bson(["$set": Bson(["reporterUsername": Bson(newUsername)])]));
+        collection.updateMany(Bson(["assigneeId": Bson(userId)]),
+            Bson(["$set": Bson(["assigneeUsername": Bson(newUsername)])]));
+    }
+
     private SupportIssueRecord[] fetchPage(Bson query, int offset, int limit, Bson sort) @trusted {
         FindOptions opts;
         opts.sort = sort;
