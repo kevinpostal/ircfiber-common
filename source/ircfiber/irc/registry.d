@@ -109,8 +109,13 @@ final class ServerRegistry {
             server.lastHeartbeat = Clock.currTime.toUnixTime!long * 1000;
             server.isHealthy = true;
             server.draining = false;
+            // The write exclusion fences every other writer, but a coordinated
+            // holder replacement publishes maintenance:active:<server> and then
+            // starts this server's first new engine, which must register to
+            // restore the frozen rows. Refusing it here deadlocks the swap
+            // until the collector's deadline (old engine stays stopped).
             auto result = db.eval!string(q"LUA
-if redis.call('EXISTS', KEYS[1]) ~= 0 then return {'maintenance'} end
+if redis.call('EXISTS', KEYS[1]) ~= 0 and redis.call('EXISTS', KEYS[5]) == 0 then return {'maintenance'} end
 local kind = redis.call('TYPE', KEYS[4]).ok
 if kind ~= 'none' and kind ~= 'set' then return {'changed'} end
 if (redis.call('HGET', KEYS[2], 'data') or '') ~= ARGV[1] then return {'changed'} end
@@ -119,7 +124,8 @@ redis.call('HDEL', KEYS[2], 'draining', 'hotswapAt')
 redis.call('DEL', KEYS[3])
 redis.call('SADD', KEYS[4], ARGV[4])
 return {'registered'}
-LUA", [NETWORK_WRITE_EXCLUSION_KEY, key, RedisKeys.draining(server.serverId), RedisKeys.serverList()],
+LUA", [NETWORK_WRITE_EXCLUSION_KEY, key, RedisKeys.draining(server.serverId), RedisKeys.serverList(),
+                 "irc:holder:maintenance:active:" ~ server.serverId],
                 [previous, server.toJson().toString(), server.lastHeartbeat.to!string, server.serverId]);
             if (!result.empty && result.front == "registered") return;
             if (!result.empty && result.front == "maintenance") throw new NetworkWriteUnavailableException();
