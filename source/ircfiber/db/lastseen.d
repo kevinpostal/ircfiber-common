@@ -42,6 +42,38 @@ return 0`;
         return result;
     }
 
+    /// Folded nick keys the user has a DM history with on one network.
+    /// Fields are `<networkId>:<bufferKey>`; only entries whose buffer
+    /// does not start with a channel prefix (`#`, `&`, `!`, `+`) count.
+    string[] queryKeys(string userId, string networkId) {
+        import ircfiber.db.friends : friendNickKey;
+        string[] result;
+        bool[string] seen;
+        string prefix = networkId ~ ":";
+        string[string] fields;
+        try {
+            import std.uuid : parseUUID;
+            fields = redis.hgetAll(RedisKeys.lastSeen(parseUUID(userId).toString()));
+        } catch (Exception) {
+            return result;
+        }
+        foreach (field; fields.byKey) {
+            if (field.length <= prefix.length) continue;
+            if (field[0 .. prefix.length] != prefix) continue;
+            string rest = field[prefix.length .. $];
+            if (!rest.length) continue;
+            if (rest[0] == '#' || rest[0] == '&' || rest[0] == '!' || rest[0] == '+') continue;
+            string key;
+            try key = friendNickKey(rest);
+            catch (Exception) continue;
+            if (key.length && key !in seen) {
+                seen[key] = true;
+                result ~= key;
+            }
+        }
+        return result;
+    }
+
     /// One persisted field, or 0 when it is missing or unparsable.
     long get(UUID userId, string field) {
         try {
