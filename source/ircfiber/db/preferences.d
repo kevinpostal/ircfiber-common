@@ -187,6 +187,7 @@ immutable ClientPrefSpec[] CLIENT_PREFS = [
     ClientPrefSpec("removeTrackers", ClientPrefKind.bool_),
     ClientPrefSpec("blurUnrecognizedLinks", ClientPrefKind.bool_),
     ClientPrefSpec("peopleSort", ClientPrefKind.enum_, ["recent", "name", "online"]),
+    ClientPrefSpec("liquidGlass", ClientPrefKind.bool_),
 ];
 
 /// One client install's own display, member-list and web client settings
