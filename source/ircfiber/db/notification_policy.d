@@ -35,6 +35,9 @@ enum MAX_QUIET_WINDOWS = 14;
 /// Most breakthrough VIP nicks, and the longest one in bytes.
 enum MAX_VIP = 50;
 enum MAX_VIP_BYTES = 64;
+/// Most `highlight.exclude` entries, and the longest one in bytes.
+enum MAX_HIGHLIGHT_EXCLUDE = 100;
+enum MAX_HIGHLIGHT_EXCLUDE_BYTES = 256;
 /// `clients` keys: `web` plus one per device profile.
 enum MAX_CLIENTS = 1 + MAX_DEVICE_PROFILES;
 /// The `clients` key of every browser.
@@ -107,6 +110,13 @@ struct HighlightSettings {
     HighlightWord[] words;
     bool wholeWord = true;
     bool caseSensitive = false;
+    /// Sender masks (`nick` or `nick!user@host`, `*`/`?` wildcards) that never
+    /// count as a highlight or mention. Matched with the ignore-mask matcher
+    /// (frontend `lib/ignore.ts`, backend `notify/ignore.d`).
+    string[] exclude;
+    /// Network-service senders (the canonical service nicks) never count as
+    /// a mention. Default true.
+    bool ignoreServices = true;
 }
 
 /// How alerts look.
@@ -224,6 +234,10 @@ struct NotificationPolicy {
         h["words"] = words;
         h["wholeWord"] = Json(highlight.wholeWord);
         h["caseSensitive"] = Json(highlight.caseSensitive);
+        auto exclude = Json.emptyArray;
+        foreach (n; highlight.exclude) exclude ~= Json(n);
+        h["exclude"] = exclude;
+        h["ignoreServices"] = Json(highlight.ignoreServices);
         j["highlight"] = h;
         auto pr = Json.emptyObject;
         pr["preview"] = Json(presentation.preview);
@@ -360,6 +374,17 @@ struct NotificationPolicy {
                 }
                 readBool(*h, "wholeWord", p.highlight.wholeWord, repair);
                 readBool(*h, "caseSensitive", p.highlight.caseSensitive, repair);
+                if (auto v = "exclude" in *h) {
+                    Json[] items;
+                    if (!arrayItems(*v, items)) {
+                        repair = true;
+                    } else {
+                        bool bad;
+                        p.highlight.exclude = normalizeExcludeStrings(items, bad);
+                        if (bad) repair = true;
+                    }
+                }
+                readBool(*h, "ignoreServices", p.highlight.ignoreServices, repair);
             }
         }
         if (auto pr = "presentation" in j) {
@@ -836,6 +861,11 @@ void applyPatch(ref NotificationPolicy p, Json patch) {
         }
         if (auto v = "wholeWord" in *h) p.highlight.wholeWord = v.get!bool;
         if (auto v = "caseSensitive" in *h) p.highlight.caseSensitive = v.get!bool;
+        if (auto v = "exclude" in *h) {
+            bool bad;
+            p.highlight.exclude = normalizeExcludeStrings(v.get!(Json[]), bad);
+        }
+        if (auto v = "ignoreServices" in *h) p.highlight.ignoreServices = v.get!bool;
     }
     if (auto pr = "presentation" in patch) {
         if (auto v = "preview" in *pr) p.presentation.preview = v.get!string;
@@ -1102,6 +1132,31 @@ private string[] normalizeVip(const Json[] items, out bool bad) {
     return out_;
 }
 
+/// `exclude` entries: trimmed, 1–`MAX_HIGHLIGHT_EXCLUDE_BYTES`-byte,
+/// case-insensitively unique (first spelling wins), at most
+/// `MAX_HIGHLIGHT_EXCLUDE`; anything dropped (other than a duplicate) sets `bad`.
+private string[] normalizeExcludeStrings(const Json[] items, out bool bad) {
+    string[] out_;
+    foreach (item; items) {
+        if (item.type != Json.Type.string) {
+            bad = true;
+            continue;
+        }
+        const s = item.get!string.strip;
+        if (!s.length || s.length > MAX_HIGHLIGHT_EXCLUDE_BYTES) {
+            bad = true;
+            continue;
+        }
+        if (out_.canFind!((a, b) => icmp(a, b) == 0)(s)) continue;
+        out_ ~= s;
+    }
+    if (out_.length > MAX_HIGHLIGHT_EXCLUDE) {
+        out_ = out_[0 .. MAX_HIGHLIGHT_EXCLUDE];
+        bad = true;
+    }
+    return out_;
+}
+
 /// `{w, urgent}` items normalized like `normalizeHighlightWords` (the first
 /// spelling keeps its `urgent`), at most `MAX_HIGHLIGHT_WORDS`; anything
 /// malformed or dropped (other than a duplicate) sets `bad`.
@@ -1217,8 +1272,15 @@ private string checkHighlightPatch(Json v, ref string field) {
     if (v.type != Json.Type.object) return "invalid_value";
     foreach (string k, x; v) {
         field = "highlight." ~ k;
-        if (k == "wholeWord" || k == "caseSensitive") {
+        if (k == "wholeWord" || k == "caseSensitive" || k == "ignoreServices") {
             if (x.type != Json.Type.bool_) return "invalid_value";
+        } else if (k == "exclude") {
+            if (x.type != Json.Type.array || x.length > MAX_HIGHLIGHT_EXCLUDE) return "invalid_value";
+            foreach (item; x) {
+                if (item.type != Json.Type.string) return "invalid_value";
+                const s = item.get!string.strip;
+                if (!s.length || s.length > MAX_HIGHLIGHT_EXCLUDE_BYTES) return "invalid_value";
+            }
         } else if (k == "words") {
             if (x.type != Json.Type.array || x.length > MAX_HIGHLIGHT_WORDS) return "invalid_value";
             foreach (item; x) {
@@ -1344,7 +1406,8 @@ unittest {
     p.quiet.windows = templateWindows("offHours");
     p.quiet.breakthrough = QuietBreakthrough(["Alice", "bob"], 0, false);
     p.quiet.summary = false;
-    p.highlight = HighlightSettings([HighlightWord("outage", true), HighlightWord("deploy", false)], false, true);
+    p.highlight = HighlightSettings([HighlightWord("outage", true), HighlightWord("deploy", false)], false, true,
+        ["GitHub", "*bot*!*@*"], false);
     p.presentation = Presentation("sender", 120);
     p.email = EmailSettings("daily", 23);
     p.networks["n1"] = "muted";
@@ -1366,6 +1429,7 @@ unittest {
     auto p2 = NotificationPolicy.fromJson(pj, repair);
     assert(!repair);
     assert(p2.toJson().toString() == pj.toString(), "byte-identical round trip");
+    assert(p2.highlight.exclude == ["GitHub", "*bot*!*@*"] && !p2.highlight.ignoreServices);
     assert(p2.clients[CLIENT_WEB].hasSnooze && p2.clients[CLIENT_WEB].snoozeUntil == 0);
     assert(!p2.clients[DEV].hasSnooze);
 }
@@ -1411,6 +1475,34 @@ unittest {
     assert("autoDismiss" !in p.toJson()["presentation"]);
 }
 
+@("NotificationPolicy.fromJson: old policies decode with exclude=[] and ignoreServices=true")
+unittest {
+    bool repair;
+    // A v2 policy stored before exclude/ignoreServices existed.
+    auto legacy = parseJsonString(`{"v":2,"rev":3,"snoozeUntil":0,
+        "matrix":{"dm":{"desktop":true,"sound":true,"mobile":true,"email":true}},
+        "quiet":{"enabled":false,"tz":"","tzMode":"account",
+        "windows":[{"days":[0,1,2,3,4,5,6],"start":"22:00","end":"08:00"}],
+        "breakthrough":{"vip":[],"repeatSec":180,"urgentWords":true},"summary":true},
+        "highlight":{"words":[{"w":"outage","urgent":true}],"wholeWord":true,"caseSensitive":false},
+        "presentation":{"preview":"full","coalesceSec":30},"mobile":{"idleSec":60},
+        "email":{"mode":"delay15","dailyHour":8},"networks":{},"clients":{},
+        "migratedAt":0,"bannerDismissed":false}`);
+    auto p = NotificationPolicy.fromJson(legacy, repair);
+    assert(!repair);
+    assert(!p.highlight.exclude.length && p.highlight.ignoreServices);
+    assert(p.toJson()["highlight"]["exclude"].type == Json.Type.array);
+    assert(p.toJson()["highlight"]["ignoreServices"].get!bool);
+
+    // Damage keeps defaults and flags repair.
+    auto bad = parseJsonString(`{"highlight":{"exclude":"nope","ignoreServices":"yes"}}`);
+    p = NotificationPolicy.fromJson(bad, repair);
+    assert(repair && !p.highlight.exclude.length && p.highlight.ignoreServices);
+    bad = parseJsonString(`{"highlight":{"exclude":["ok",42,"  "]}}`);
+    p = NotificationPolicy.fromJson(bad, repair);
+    assert(repair && p.highlight.exclude == ["ok"]);
+}
+
 @("validatePatch: every error code")
 unittest {
     assert(patchError(`[]`) == "bad_request");
@@ -1451,6 +1543,14 @@ unittest {
     assert(patchError(`{"highlight":{"words":["outage"]}}`) == "invalid_value");
     assert(patchError(`{"highlight":{"words":[{"w":"outage","loud":true}]}}`) == "unknown_field");
     assert(patchError(`{"highlight":{"words":[{"w":"outage","urgent":true}],"wholeWord":false}}`) == "");
+    assert(patchError(`{"highlight":{"exclude":["GitHub","*bot*!*@*"],"ignoreServices":false}}`) == "");
+    assert(patchError(`{"highlight":{"exclude":[]}}`) == "");
+    assert(patchError(`{"highlight":{"ignoreServices":true}}`) == "");
+    assert(patchError(`{"highlight":{"exclude":[""]}}`) == "invalid_value");
+    assert(patchError(`{"highlight":{"exclude":["ok",42]}}`) == "invalid_value");
+    assert(patchField(`{"highlight":{"exclude":[""]}}`) == "highlight.exclude");
+    assert(patchError(`{"highlight":{"ignoreServices":"yes"}}`) == "invalid_value");
+    assert(patchError(`{"highlight":{"excluded":[]}}`) == "unknown_field");
     assert(patchError(`{"presentation":{"preview":"blurry"}}`) == "invalid_value");
     assert(patchError(`{"presentation":{"coalesceSec":60}}`) == "invalid_value");
     assert(patchError(`{"presentation":{"autoDismiss":false}}`) == "unknown_field");
@@ -1480,7 +1580,8 @@ unittest {
     applyPatch(p, parseJsonString(`{"matrix":{"all":{"sound":false}},"networks":{"n1":null,"n2":"all"},
         "quiet":{"enabled":true,"tz":"Europe/Berlin","windows":[{"days":[5,6],"start":"00:00","end":"24:00"}],
         "breakthrough":{"vip":["Bob","bob"," alice "]}},
-        "highlight":{"words":[{"w":" Outage ","urgent":true},{"w":"outage"},{"w":"deploy"}],"caseSensitive":true},
+        "highlight":{"words":[{"w":" Outage ","urgent":true},{"w":"outage"},{"w":"deploy"}],"caseSensitive":true,
+        "exclude":[" GitHub ","github","*bot*!*@*"],"ignoreServices":false},
         "presentation":{"coalesceSec":0},"email":{"mode":"daily","dailyHour":7},"bannerDismissed":true,"snoozeUntil":99}`));
     assert(matchPreset(p) == "custom" && !p.matrix[NotifyClass.all].sound && p.matrix[NotifyClass.all].mobile);
     assert(p.networks == ["n2": "all"] && before.networks == ["n1": "muted"]);
@@ -1489,6 +1590,7 @@ unittest {
     assert(p.quiet.breakthrough.vip == ["Bob", "alice"] && p.quiet.breakthrough.repeatSec == 180);
     assert(p.highlight.words == [HighlightWord("Outage", true), HighlightWord("deploy", false)]);
     assert(p.highlight.caseSensitive && p.highlight.wholeWord);
+    assert(p.highlight.exclude == ["GitHub", "*bot*!*@*"] && !p.highlight.ignoreServices);
     assert(p.presentation == Presentation("full", 0));
     assert(p.email == EmailSettings("daily", 7) && p.bannerDismissed && p.snoozeUntil == 99);
     assert(p.rev == 1, "applyPatch does not bump rev");
