@@ -546,6 +546,24 @@ string[] sanitizeHubFooter(Json input) {
     return result;
 }
 
+/// Validates a client-supplied hub-rail order: known `HUB_SLOTS` ids only,
+/// each once, in the client's order. Never throws.
+string[] sanitizeHubRailOrder(Json input) {
+    string[] result;
+    if (input.type != Json.Type.array)
+        return result;
+    foreach (entry; input) {
+        if (result.length >= HUB_SLOTS.length)
+            break;
+        if (entry.type != Json.Type.string)
+            continue;
+        const id = entry.get!string;
+        if (HUB_SLOTS.canFind(id) && !result.canFind(id))
+            result ~= id;
+    }
+    return result;
+}
+
 /// User preference settings.
 struct UserPreferences {
     /// Pinned channels in "networkId:#channel" format.
@@ -592,6 +610,18 @@ struct UserPreferences {
     /// `hubFooter` on the wire: the ordered list, or JSON null while unset.
     Json hubFooterJson() const {
         return hubFooterSet ? stringArrayJson(hubFooter) : Json(null);
+    }
+
+    /// Order of the movable hub controls in the rail (`HUB_SLOTS` ids as
+    /// drawn top group then bottom group). Meaningful only while
+    /// `hubRailOrderSet`: unset is the client's default order.
+    /// POST /api/me/hub-rail-order, fanned out as a `hubRailOrder` pref_update.
+    string[] hubRailOrder;
+    bool hubRailOrderSet;
+
+    /// `hubRailOrder` on the wire: the ordered list, or JSON null while unset.
+    Json hubRailOrderJson() const {
+        return hubRailOrderSet ? stringArrayJson(hubRailOrder) : Json(null);
     }
 
     /// IRCCloud-style ignore masks (nick!user@host globs), synced across
@@ -737,6 +767,7 @@ struct UserPreferences {
         j["networkOrder"] = networkOrder is null ? Json.emptyArray : serializeToJson(networkOrder);
         j["hubFolders"] = hubFolders is null ? Json.emptyArray : serializeToJson(hubFolders);
         j["hubFooter"] = hubFooterJson();
+        j["hubRailOrder"] = hubRailOrderJson();
         j["ignores"] = ignores is null ? Json.emptyArray : serializeToJson(ignores);
         auto bp = Json.emptyObject;
         foreach (k, v; bufferPrefs)
@@ -891,6 +922,15 @@ struct UserPreferences {
                 p.hubFooterSet = true;
             } else if (hl.type != Json.Type.null_) {
                 logFieldInvalid(userId, "hubFooter", hl.type, "array or null");
+                needsRepair = true;
+            }
+        }
+        if (auto hr = "hubRailOrder" in json) {
+            if (hr.type == Json.Type.array) {
+                p.hubRailOrder = sanitizeHubRailOrder(*hr);
+                p.hubRailOrderSet = true;
+            } else if (hr.type != Json.Type.null_) {
+                logFieldInvalid(userId, "hubRailOrder", hr.type, "array or null");
                 needsRepair = true;
             }
         }
@@ -2396,6 +2436,23 @@ unittest {
     const capped = sanitizeHubFooter(parseJsonString(`["home", "dms", "activity", "settings", "voice", "fund"]`));
     assert(capped == ["home", "dms", "activity", "settings"], "the footer keeps its first HUB_FOOTER_MAX controls");
     assert(sanitizeHubFooter(Json.emptyObject).length == 0);
+}
+
+@("hubRailOrder round-trips, keeps unset apart from set, and drops unknown or repeated slots")
+unittest {
+    UserPreferences prefs;
+    assert(prefs.toJson()["hubRailOrder"].type == Json.Type.null_, "unset is null on the wire");
+    assert(!UserPreferences.fromJson(prefs.toJson()).prefs.hubRailOrderSet);
+
+    prefs.hubRailOrder = ["activity", "home", "voice", "dms", "settings", "fund"];
+    prefs.hubRailOrderSet = true;
+    const back = UserPreferences.fromJson(prefs.toJson()).prefs;
+    assert(back.hubRailOrderSet);
+    assert(back.hubRailOrder == ["activity", "home", "voice", "dms", "settings", "fund"], "rail order is kept");
+
+    const clean = sanitizeHubRailOrder(parseJsonString(`["voice", "nope", "voice", 7, "fund"]`));
+    assert(clean == ["voice", "fund"]);
+    assert(sanitizeHubRailOrder(Json.emptyObject).length == 0);
 }
 
 @("prefsRepo.load self-heals a corrupt blob by deleting the key")
